@@ -13,7 +13,13 @@ const STATUS_COLORS = {
   "In Progress": "#3d7ccf",
   "Resolved": "#2a9d8f"
 };
-const HAZARD_ICON = "⚠️";
+const HAZARD_TYPES = { "Fallen tree": "🌳", "Blocked path": "🚧", "Flooding": "🌊", "Other": "⚠️" };
+const DEFAULT_TYPE = "Other";
+const HAZARD_ICON = HAZARD_TYPES[DEFAULT_TYPE];
+
+function typeIcon(type) {
+  return HAZARD_TYPES[type] || HAZARD_ICON;
+}
 const FALLBACK_GRADIENT = ["#f5b700", "#e07a1f"]; // used when a report has no photo
 
 
@@ -52,19 +58,20 @@ function showToast(message) {
   showToast.timer = setTimeout(() => toast.classList.remove("show"), 2600);
 }
 
-// Link that opens the OpenWeather map centered on a spot.
-function openWeatherMapUrl(lat, lng) {
-  return `https://openweathermap.org/weathermap?basemap=map&cities=true&layer=temperature&lat=${lat}&lon=${lng}&zoom=14`;
-}
-
-// Link that opens Google Maps on a spot.
-function googleMapsUrl(lat, lng) {
-  return `https://www.google.com/maps?q=${lat},${lng}`;
-}
 
 // The teardrop pin used on both maps (colored by status).
-function pinHtml(status, extraClass = "") {
-  return `<div class="pin${extraClass}" style="--c:${STATUS_COLORS[status]}"><span>${HAZARD_ICON}</span></div>`;
+function pinHtml(status, extraClass = "", type = DEFAULT_TYPE) {
+  return `<div class="pin${extraClass}" style="--c:${STATUS_COLORS[status]}"><span>${typeIcon(type)}</span></div>`;
+}
+
+// One place for the OpenStreetMap tile layer (both maps use it). Attribution is required by OSM.
+function addOsmTiles(targetMap) {
+  const layer = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+  }).addTo(targetMap);
+  layer.once("tileerror", () => showToast("Map tiles failed to load. Check your connection."));
+  return layer;
 }
 
 
@@ -72,7 +79,7 @@ function pinHtml(status, extraClass = "") {
 
 let reports = [];
 let selectedId = null;
-let filters = { status: "all" };
+let filters = { status: "all", type: "all" };
 
 function isValidReport(r) {
   return r
@@ -89,6 +96,13 @@ function loadReports() {
 
     reports = stored.filter(isValidReport).map(r => ({
       ...r,
+      // Fill in anything missing so old or damaged data can't crash the page.
+      type: HAZARD_TYPES[r.type] ? r.type : DEFAULT_TYPE,
+      loc: String(r.loc || "Unknown location"),
+      desc: String(r.desc || ""),
+      name: String(r.name || "Anonymous"),
+      created: typeof r.created === "string" ? r.created : new Date().toISOString(),
+      photo: typeof r.photo === "string" && r.photo.startsWith("data:image/") ? r.photo : "",
       // Older reports might not have a history yet, so start one from their current status.
       history: Array.isArray(r.history) ? r.history : [{ status: r.status, at: r.created }]
     }));
@@ -97,11 +111,14 @@ function loadReports() {
   }
 }
 
+// Returns true if saved, false if the browser refused (for example, storage is full).
 function saveReports() {
   try {
     localStorage.setItem("hp-reports", JSON.stringify(reports));
+    return true;
   } catch (err) {
     showToast("Could not save. Browser storage may be full.");
+    return false;
   }
 }
 
@@ -149,19 +166,34 @@ async function fetchWeather(lat, lng) {
   url.searchParams.set("units", "metric");
   url.searchParams.set("appid", apiKey);
 
+  // Give up after 10 seconds so the panel never stays on "Loading" forever.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+
   let response;
   try {
-    response = await fetch(url);
+    response = await fetch(url, { signal: controller.signal });
   } catch (err) {
-    throw new Error("Network error. Check your internet connection.");
+    throw new Error(err.name === "AbortError"
+      ? "The weather service took too long to answer. Try again."
+      : "Network error. Check your internet connection.");
+  } finally {
+    clearTimeout(timer);
   }
 
   if (response.status === 401) throw new Error("Invalid API key. New keys can take a while to activate.");
   if (response.status === 429) throw new Error("Too many requests. Please wait a bit and try again.");
   if (!response.ok) throw new Error("Weather request failed (HTTP " + response.status + ").");
 
-  const data = await response.json();
-  if (!data.main) throw new Error("Unexpected weather response. Try again.");
+  let data;
+  try {
+    data = await response.json();
+  } catch (err) {
+    throw new Error("Unexpected weather response. Try again.");
+  }
+  if (!data.main || typeof data.main.temp !== "number") {
+    throw new Error("Unexpected weather response. Try again.");
+  }
 
   weatherCache.set(cacheKey, { data, time: Date.now() });
   return data;
@@ -194,6 +226,10 @@ async function showWeather(lat, lng, label, boxSelector = "#wx") {
     const windSpeed = data.wind && data.wind.speed != null ? data.wind.speed : null;
     const rainLastHour = data.rain && data.rain["1h"] != null ? data.rain["1h"] : 0;
     const isRisky = rainLastHour > 0 || (windSpeed ?? 0) >= 8;
+    const fmtTemp = v => Number.isFinite(v) ? v.toFixed(1) + " °C" : "N/A";
+    const updatedAt = data.dt
+      ? new Date(data.dt * 1000).toLocaleTimeString("en-PH", { timeStyle: "short" })
+      : "just now";
 
     box.innerHTML = `
       <div class="wx">
@@ -201,9 +237,10 @@ async function showWeather(lat, lng, label, boxSelector = "#wx") {
         <div>
           <strong>${escapeHtml(label)}</strong>
           <div class="meta">${escapeHtml(condition.description || "Not available")}</div>
-          <div class="temp">${data.main.temp.toFixed(1)} °C</div>
+          <div class="temp">${fmtTemp(data.main.temp)}</div>
+          <div class="meta">${data.name ? "Nearest station: " + escapeHtml(data.name) + " · " : ""}Updated ${updatedAt}</div>
           <div class="meta">
-            Feels like ${data.main.feels_like.toFixed(1)} °C ·
+            Feels like ${fmtTemp(data.main.feels_like)} ·
             Humidity ${data.main.humidity}% ·
             Wind ${windSpeed ?? "N/A"} m/s${rainLastHour ? " · Rain " + rainLastHour + " mm/h" : ""}
           </div>
@@ -227,7 +264,7 @@ function makePinIcon(report) {
   const selectedClass = selectedId === report.id ? " sel" : "";
   return L.divIcon({
     className: "",
-    html: pinHtml(report.status, selectedClass),
+    html: pinHtml(report.status, selectedClass, report.type),
     iconSize: [36, 36],
     iconAnchor: [18, 34]
   });
@@ -237,10 +274,7 @@ function drawMap(visibleReports) {
   // Create the map the first time only.
   if (!map) {
     map = L.map("map").setView([DEFAULT_LAT, DEFAULT_LNG], 15);
-    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-      maxZoom: 19,
-      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-    }).addTo(map);
+    addOsmTiles(map);
     pinLayer = L.layerGroup().addTo(map);
   }
 
@@ -249,13 +283,13 @@ function drawMap(visibleReports) {
   visibleReports.forEach(report => {
     const marker = L.marker([report.lat, report.lng], {
       icon: makePinIcon(report),
-      title: "Hazard · " + report.status
+      title: report.type + " · " + report.status
     }).addTo(pinLayer);
 
     // Hover: short preview of what happened at this spot.
     const shortDesc = report.desc.length > 60 ? report.desc.slice(0, 60) + "…" : report.desc;
     marker.bindTooltip(
-      `<b>${escapeHtml(report.loc)}</b><br>${escapeHtml(shortDesc)}`,
+      `${typeIcon(report.type)} <b>${escapeHtml(report.loc)}</b><br>${escapeHtml(shortDesc)}`,
       { direction: "top", offset: [0, -30] }
     );
 
@@ -285,7 +319,9 @@ function drawMap(visibleReports) {
 }
 
 function getVisibleReports() {
-  const list = reports.filter(r => filters.status === "all" || r.status === filters.status);
+  const list = reports.filter(r =>
+    (filters.status === "all" || r.status === filters.status) &&
+    (filters.type === "all" || r.type === filters.type));
   const sortBy = $("#sort").value;
 
   if (sortBy === "old") {
@@ -301,11 +337,11 @@ function reportCardHtml(report) {
   return `
     <article class="card ${selectedId === report.id ? "on" : ""}" data-id="${escapeHtml(report.id)}" tabindex="0" aria-label="Select hazard report">
       <div class="photo" style="${photoStyle(report)}">
-        ${report.photo ? "" : HAZARD_ICON}
+        ${report.photo ? "" : typeIcon(report.type)}
         <span class="badge" style="background:${STATUS_COLORS[report.status]};color:#fff">${report.status}</span>
       </div>
       <div class="cbody">
-        <h3>${HAZARD_ICON} Hazard report</h3>
+        <h3>${typeIcon(report.type)} ${escapeHtml(report.type)}</h3>
         <div class="meta">${escapeHtml(report.loc)} · ${formatDate(report.created)}</div>
         <p class="desc">${escapeHtml(report.desc)}</p>
         <button class="del upd" data-open="${escapeHtml(report.id)}">Details &amp; update status</button>
@@ -366,18 +402,14 @@ function openReportDetails(id) {
 
   $("#dTitle").textContent = "Hazard details";
   $("#dBody").innerHTML = `
-    <div class="big" style="${photoStyle(report)}">${report.photo ? "" : HAZARD_ICON}</div>
+    <div class="big" style="${photoStyle(report)}">${report.photo ? "" : typeIcon(report.type)}</div>
     <div>
-      <h3 style="font-size:1.4rem">${HAZARD_ICON} Hazard report</h3>
+      <h3 style="font-size:1.4rem">${typeIcon(report.type)} ${escapeHtml(report.type)}</h3>
       <div class="meta">${escapeHtml(report.loc)}</div>
       <div class="meta">Reported by ${escapeHtml(report.name)} · ${formatDate(report.created)} · ${report.lat.toFixed(5)}, ${report.lng.toFixed(5)}</div>
       <div class="lbl" style="margin-top:12px">What happened</div>
       <p style="margin:0 0 10px">${escapeHtml(report.desc)}</p>
       <span class="tag" style="--c:${STATUS_COLORS[report.status]}"><span class="dot"></span>${report.status}</span>
-    </div>
-    <div class="panel" style="margin:0">
-      <h3>Weather at this spot</h3>
-      <div id="dWx"></div>
     </div>
     <div class="stbar">
       <label>Update status<select class="fld" id="dStatus">${statusOptions}</select></label>
@@ -387,9 +419,15 @@ function openReportDetails(id) {
       <div class="lbl">Status history</div>
       <ul class="tl">${historyItems}</ul>
     </div>
-    <a class="btn" href="${googleMapsUrl(report.lat, report.lng)}" target="_blank" rel="noopener">Open in Google Maps</a>
-    <a class="btn" href="${openWeatherMapUrl(report.lat, report.lng)}" target="_blank" rel="noopener">View on OpenWeather map</a>
+    <button class="btn" id="dMap">View on Leaflet map</button>
     <button class="del" id="dDel">Delete report</button>`;
+
+  // Close the dialog and zoom the Leaflet map to this hazard.
+  $("#dMap").onclick = () => {
+    $("#dlg").close();
+    map.setView([report.lat, report.lng], 17);
+    $("#map").scrollIntoView({ behavior: "smooth", block: "center" });
+  };
 
   $("#dSave").onclick = () => {
     const newStatus = $("#dStatus").value;
@@ -420,7 +458,6 @@ function openReportDetails(id) {
   };
 
   $("#dlg").showModal();
-  showWeather(report.lat, report.lng, "Hazard location", "#dWx");
 }
 
 if (PAGE === "reports") {
@@ -483,10 +520,7 @@ if (PAGE === "report") {
   let addressTimer;
 
   const pickMap = L.map("pick").setView([DEFAULT_LAT, DEFAULT_LNG], 16);
-  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-    maxZoom: 19,
-    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-  }).addTo(pickMap);
+  addOsmTiles(pickMap);
 
   /* Type a place name in the Location box and the map pin moves there. */
 
@@ -569,7 +603,7 @@ if (PAGE === "report") {
   function makeFormPinIcon() {
     return L.divIcon({
       className: "",
-      html: pinHtml("Pending"),
+      html: pinHtml("Pending", "", $("#pType").value),
       iconSize: [36, 36],
       iconAnchor: [18, 34]
     });
@@ -596,20 +630,32 @@ if (PAGE === "report") {
 
   pickMap.on("click", e => setPin(e.latlng.lat, e.latlng.lng));
 
+  // Changing the hazard type changes the pin's icon right away.
+  $("#pType").addEventListener("change", () => {
+    if (pinMarker) pinMarker.setIcon(makeFormPinIcon());
+  });
+
   $("#useMe").onclick = () => {
     if (!navigator.geolocation) {
       $("#pErr").textContent = "Your browser can't get your location. Tap the map instead.";
       return;
     }
 
+    $("#pErr").textContent = "";
+    $("#pickInfo").textContent = "Finding your location…";
+
     navigator.geolocation.getCurrentPosition(
       position => {
         setPin(position.coords.latitude, position.coords.longitude);
         pickMap.setView(pinPosition, 17);
       },
-      () => {
-        $("#pErr").textContent = "Could not get your location. Tap the map instead.";
-      }
+      error => {
+        $("#pickInfo").textContent = "Tap the map where the hazard is.";
+        $("#pErr").textContent = error.code === 1
+          ? "Location permission was denied. Allow it in your browser, or tap the map instead."
+          : "Could not get your location. Tap the map instead.";
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
     );
   };
 
@@ -663,6 +709,7 @@ if (PAGE === "report") {
     const locationName = $("#pLoc").value.trim();
     const description = $("#pDesc").value.trim();
     const reporterName = $("#pName").value.trim() || "Anonymous";
+    const reportType = $("#pType").value;
 
     if (!pinPosition) {
       $("#pErr").textContent = "Tap the map to drop a pin where the hazard is.";
@@ -679,11 +726,18 @@ if (PAGE === "report") {
       return;
     }
 
+    if (!HAZARD_TYPES[reportType]) {
+      $("#pErr").textContent = "Choose a hazard type.";
+      $("#pType").focus();
+      return;
+    }
+
     $("#pErr").textContent = "";
     const now = new Date().toISOString();
 
     reports.push({
       id: "r" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+      type: reportType,
       loc: locationName,
       desc: description,
       name: reporterName,
@@ -694,7 +748,11 @@ if (PAGE === "report") {
       created: now,
       history: [{ status: "Pending", at: now }]
     });
-    saveReports();
+    if (!saveReports()) {
+      reports.pop(); // it was not saved, so don't keep it in memory either
+      $("#pErr").textContent = "Could not save the report. Try without the photo, or delete old reports.";
+      return;
+    }
 
     window.location.href = "reports.html#posted"; // send the user to the Reports page
   };
@@ -731,6 +789,12 @@ $("#menuBtn").onclick = () => {
 };
 
 $("#nav").addEventListener("click", () => $("#nav").classList.remove("open"));
+
+
+/* ---------- Connection status ---------- */
+
+window.addEventListener("offline", () => showToast("You are offline. Weather and place search need internet."));
+window.addEventListener("online", () => showToast("Back online."));
 
 
 /* ---------- Start ---------- */
