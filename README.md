@@ -2,7 +2,7 @@
 
 HazardPin helps people stay alert about hazardous places and disasters in their community. People can pin a hazard on a map (fallen tree, blocked path, flooding), see where it is and if it is already fixed, and check the live weather at that spot.
 
-**Users:** all people in the phillipines.
+**Users:** barangays and all people in the Philippines.
 
 **Made with:** Leaflet.js, OpenStreetMap, OpenWeather API, HTML, CSS, JavaScript
 
