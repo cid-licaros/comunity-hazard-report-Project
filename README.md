@@ -28,4 +28,5 @@ HazardPin helps people stay alert about hazardous places and disasters in their 
 Member 
 
 cedric james e licaros
+
 don justin pandong
